@@ -18,7 +18,7 @@ pub use document_pdf::{
 };
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -40,16 +40,46 @@ pub struct ServiceError {
 }
 
 impl ServiceError {
-    /// Builds an error from a stable code and a human-readable message.
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    /// Forwards an upstream code and message that already carry their own
+    /// contract. Crate-internal: product code builds failures through the typed
+    /// constructors below, so no site invents a code of its own.
+    fn forwarded(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self { code: code.into(), message: message.into(), params: Value::Null }
     }
 
-    /// Attaches the machine-readable parameters of the code.
-    #[must_use]
-    pub fn with_params(mut self, params: Value) -> Self {
-        self.params = params;
-        self
+    /// `io/read`: reading an input file failed.
+    pub fn io_read(path: &Path, error: &io::Error) -> Self {
+        Self {
+            code: "io/read".to_owned(),
+            message: format!("failed to read {}: {error}", path.display()),
+            params: json!({ "path": path.display().to_string(), "kind": format!("{:?}", error.kind()) }),
+        }
+    }
+
+    /// `format/invalid`: an input or generated document failed validation.
+    pub fn format_invalid(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self { code: "format/invalid".to_owned(), message: reason.clone(), params: json!({ "reason": reason }) }
+    }
+
+    /// `io/exists`: the target is present and overwrite was not granted.
+    pub fn io_exists(path: &Path) -> Self {
+        Self {
+            code: "io/exists".to_owned(),
+            message: format!("{} already exists; pass overwrite to replace it", path.display()),
+            params: json!({ "path": path.display().to_string() }),
+        }
+    }
+
+    /// `session/argument-invalid`: a request argument was rejected.
+    pub fn argument_invalid(message: impl Into<String>, extra: Value) -> Self {
+        let message = message.into();
+        let mut params = serde_json::Map::new();
+        params.insert("reason".to_string(), json!(message));
+        if let Value::Object(extra) = extra {
+            params.extend(extra);
+        }
+        Self { code: "session/argument-invalid".to_owned(), message, params: Value::Object(params) }
     }
 
     /// Returns the stable error code.
@@ -82,9 +112,9 @@ impl From<document_pdf::ServiceError> for ServiceError {
         // Carry the engine's frozen payload through instead of dropping it and
         // leaving the binding to guess parameters from the message.
         let params = error.params().map(document_pdf::ErrorParams::to_json);
-        let mut lifted = Self::new(error.code(), error.message());
+        let mut lifted = Self::forwarded(error.code(), error.message());
         if let Some(params) = params {
-            lifted = lifted.with_params(params);
+            lifted.params = params;
         }
         lifted
     }
@@ -320,12 +350,7 @@ pub fn extract_images_pages(path: &Path, out_dir: &Path, ranges: &str) -> Result
         let request = DocumentArrange { order: Some(selected.clone()), rotate: None, remove: Some(remove) };
         let outcome = (|| -> Result<Vec<ExtractedImage>, ServiceError> {
             arrange(path, &temporary, &request)?;
-            let bytes = fs::read(&temporary).map_err(|error| {
-                ServiceError::new("io/read", format!("failed to read {}: {error}", temporary.display())).with_params(json!({
-                    "path": temporary.display().to_string(),
-                    "kind": format!("{:?}", error.kind()),
-                }))
-            })?;
+            let bytes = fs::read(&temporary).map_err(|error| ServiceError::io_read(&temporary, &error))?;
             Ok(extract_images_bytes(&bytes, out_dir, stem)?)
         })();
         let _ = fs::remove_file(&temporary);
@@ -353,10 +378,8 @@ pub fn extract_images_pages(path: &Path, out_dir: &Path, ranges: &str) -> Result
         }
         image.page = source;
     }
-    serde_json::to_value(&images).map_err(|error| {
-        let message = format!("the image report cannot be serialized: {error}");
-        ServiceError::new("format/invalid", message.clone()).with_params(json!({ "reason": message }))
-    })
+    serde_json::to_value(&images)
+        .map_err(|error| ServiceError::format_invalid(format!("the image report cannot be serialized: {error}")))
 }
 
 /// Expands one-based ranges such as `1-3,5`, refusing pages the PDF cannot satisfy.
@@ -449,11 +472,7 @@ pub fn merge_selected(
         ));
     }
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     let mut sources = Vec::with_capacity(inputs.len());
     let mut placements = Vec::new();
@@ -505,11 +524,7 @@ pub fn duplicate_pages(
     let total = document_pdf::inspect(path)?.pages;
     let selected = parse_page_ranges(pages, total)?;
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     // Upstream compose builds the repeated sequence in one pass, so no
     // temporary split-and-merge round trip is needed here.
@@ -550,11 +565,7 @@ pub fn insert_pages(
         return Err(invalid_pages_with(format!("page {after} is outside the {total}-page document"), json!({ "arg": "after" })));
     }
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     // Upstream compose splices both documents through one page plan, so no
     // temporary split-and-merge round trip is needed here.
@@ -631,11 +642,7 @@ pub fn insert_blank_pages(
         return Err(invalid_pages_with("`count` must be between 1 and 100", json!({ "arg": "count" })));
     }
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     // Upstream compose writes real blank pages inside the plan, so no
     // temporary created PDF or split-and-merge round trip is needed here.
@@ -724,11 +731,7 @@ pub fn replace_pages(
     };
     let replacement = chosen.len();
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     // Upstream compose splices the replacement pages at the lowest selected
     // page in one pass, so no temporary split-and-merge round trip is needed.
@@ -759,11 +762,7 @@ pub fn reverse_pages(
 ) -> Result<serde_json::Value, ServiceError> {
     let total = document_pdf::inspect(path)?.pages;
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     let reversed = match selected {
         Some(ranges) => parse_page_ranges(ranges, total)?,
@@ -792,11 +791,7 @@ pub fn move_pages(path: &Path, pages: &str, after: u32, out: &Path, overwrite: b
     let total = document_pdf::inspect(path)?.pages;
     let selected = parse_page_ranges(pages, total)?;
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     // Upstream owns the anchor rules and the relocation permutation; the
     // product only re-attaches the rejected argument to the typed failure.
@@ -824,11 +819,7 @@ pub fn swap_pages(path: &Path, pages: &str, with: &str, out: &Path, overwrite: b
     let left = parse_page_ranges(pages, total)?;
     let right = parse_page_ranges(with, total)?;
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     // Upstream owns the pairing rules and the swap permutation; the product
     // only re-attaches the rejected selections to the typed failure.
@@ -874,11 +865,7 @@ pub fn stamp_page_numbers(
         return Err(invalid_pages_with("`position` must be `center`, `top` or `bottom`", json!({ "arg": "position" })));
     }
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     let total = document_pdf::inspect(path)?.pages;
     let selected = parse_page_ranges(pages, total)?;
@@ -1043,10 +1030,8 @@ pub fn extract_links(path: &Path) -> Result<Value, ServiceError> {
 /// do not resolve to a page of the document are skipped.
 pub fn list_destinations(path: &Path) -> Result<Value, ServiceError> {
     let destinations = document_pdf::list_destinations(path)?;
-    serde_json::to_value(destinations).map_err(|error| {
-        let message = format!("the destination report cannot be serialized: {error}");
-        ServiceError::new("format/invalid", message.clone()).with_params(json!({ "reason": message }))
-    })
+    serde_json::to_value(destinations)
+        .map_err(|error| ServiceError::format_invalid(format!("the destination report cannot be serialized: {error}")))
 }
 
 /// Interleaves the pages of two PDFs into one document.
@@ -1057,11 +1042,7 @@ pub fn list_destinations(path: &Path) -> Result<Value, ServiceError> {
 /// page, and the output is replaced only when `overwrite` is true.
 pub fn interleave_pages(first: &Path, second: &Path, out: &Path, overwrite: bool) -> Result<Value, ServiceError> {
     if out.exists() && !overwrite {
-        return Err(ServiceError::new(
-            "io/exists",
-            format!("{} already exists; pass overwrite to replace it", out.display()),
-        )
-        .with_params(json!({ "path": out.display().to_string() })));
+        return Err(ServiceError::io_exists(out));
     }
     let first_pages = document_pdf::inspect(first)?.pages;
     let second_pages = document_pdf::inspect(second)?.pages;
@@ -1089,13 +1070,7 @@ fn invalid_pages(message: impl Into<String>) -> ServiceError {
 
 /// Builds a `session/argument-invalid` failure merging extra typed params over the `reason`.
 fn invalid_pages_with(message: impl Into<String>, extra: Value) -> ServiceError {
-    let message = message.into();
-    let mut params = serde_json::Map::new();
-    params.insert("reason".to_string(), json!(message.clone()));
-    if let Value::Object(extra) = extra {
-        params.extend(extra);
-    }
-    ServiceError::new("session/argument-invalid", message).with_params(Value::Object(params))
+    ServiceError::argument_invalid(message, extra)
 }
 
 /// Re-attaches typed product params to an upstream argument failure, keeping

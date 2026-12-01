@@ -33,7 +33,7 @@ const sampleParams: Record<OpenPdfErrorCode, OpenPdfErrorParams> = {
     'io/write': { path: 'output.pdf' },
     'io/exists': { path: 'output.pdf' },
     'capability/not-implemented': { feature: 'pdf_inspect' },
-    'binding/failure': {},
+    'binding/failure': { reason: 'the addon refused the request' },
 };
 
 test('every stable code renders locale-specific copy with identical params', () => {
@@ -45,23 +45,24 @@ test('every stable code renders locale-specific copy with identical params', () 
         assert.notEqual(en, 'binding text', `${code}: en copy must render from the catalog`);
         assert.notEqual(zh, 'binding text', `${code}: zh copy must render from the catalog`);
         assert.notEqual(en, zh, `${code}: rendered copy must differ between locales`);
-        const enError = new OpenPdfError(code, en, { params: sampleParams[code] });
-        const zhError = new OpenPdfError(code, zh, { params: sampleParams[code] });
+        const enError = OpenPdfError.fromWire(code, en, sampleParams[code]);
+        const zhError = OpenPdfError.fromWire(code, zh, sampleParams[code]);
         assert.equal(enError.code, zhError.code, `${code}: machine code must not depend on locale`);
         assert.deepEqual(enError.params, zhError.params, `${code}: params must not depend on locale`);
     }
     setErrorLocale('en');
 });
 
-test('an unknown code keeps its machine code and falls back in both locales', () => {
+test('an unknown code lands on binding/failure and falls back in both locales', () => {
     setErrorLocale('en');
     const en = renderErrorCopy('weird/code', { reason: 'x' }, 'binding text');
     setErrorLocale('zh-CN');
     const zh = renderErrorCopy('weird/code', { reason: 'x' }, 'binding text');
     assert.equal(en, 'binding text');
     assert.equal(zh, 'binding text');
-    const error = new OpenPdfError('weird/code' as OpenPdfErrorCode, 'binding text');
-    assert.equal(error.code, 'weird/code');
+    const error = OpenPdfError.fromWire('weird/code', 'binding text', { reason: 'x' });
+    assert.equal(error.code, 'binding/failure');
+    assert.deepEqual(error.params, { reason: 'binding text', code: 'weird/code' });
     setErrorLocale('en');
 });
 
@@ -72,7 +73,7 @@ test('machine branch and params stay stable while locale switches concurrently',
         Array.from({ length: 40 }, async (_unused, index) => {
             await Promise.resolve();
             setErrorLocale(index % 2 === 0 ? 'en-US' : 'zh-CN');
-            const error = new OpenPdfError(code, renderErrorCopy(code, params, 'binding text'), { params });
+            const error = OpenPdfError.fromWire(code, renderErrorCopy(code, params, 'binding text'), params);
             return { code: error.code, params: error.params };
         }),
     );

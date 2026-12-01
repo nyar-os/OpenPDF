@@ -58,19 +58,20 @@ test('structured binding failures keep their verifiable code', () => {
     assert.equal(error.message, 'could not read `missing.pdf` (NotFound)', 'the product copy replaces the native text');
 });
 
-test('unknown codes are preserved instead of being misclassified', () => {
+test('unknown codes land on binding/failure and keep the original code in params', () => {
     process.env.OPEN_PDF_STUB = JSON.stringify({ message: 'native text kept', code: 'weird/code' });
     const error = capture();
-    assert.equal(error.code, 'weird/code');
-    assert.equal(error.message, 'native text kept', 'a missing translation falls back to the binding text');
+    assert.equal(error.code, 'binding/failure');
+    assert.deepEqual(error.params, { reason: 'native text kept', code: 'weird/code' });
+    assert.equal(error.message, 'the native binding reported a failure: native text kept');
 });
 
-test('a broken params payload degrades to an empty parameter map', () => {
+test('a broken params payload lands on binding/failure', () => {
     process.env.OPEN_PDF_STUB = JSON.stringify({ message: 'disk said no', code: 'io/exists', detail: { params: 'not-an-object' } });
     const error = capture();
-    assert.equal(error.code, 'io/exists');
-    assert.deepEqual(error.params, {});
-    assert.equal(error.message, 'disk said no', 'an unrenderable template keeps the binding text');
+    assert.equal(error.code, 'binding/failure');
+    assert.deepEqual(error.params, { reason: 'disk said no', code: 'io/exists' });
+    assert.equal(error.message, 'the native binding reported a failure: disk said no', 'the binding text is kept as payload');
 });
 
 test('io/exists renders localized copy from the typed `path` param', () => {
@@ -101,44 +102,46 @@ test('a legacy `code: message` text is no longer decoded into a code', () => {
     process.env.OPEN_PDF_STUB = JSON.stringify({ message: 'format/unsupported: old binding text' });
     const error = capture();
     assert.equal(error.code, 'binding/failure', 'the message is never parsed for a code');
-    assert.equal(error.message, 'format/unsupported: old binding text');
+    assert.deepEqual(error.params, { reason: 'format/unsupported: old binding text' });
+    assert.equal(
+        error.message,
+        'the native binding reported a failure: format/unsupported: old binding text',
+        'the binding text is kept as payload, never parsed into a code',
+    );
 });
 
-test('a payload with an extra key is withheld', () => {
+test('a payload with an extra key lands on binding/failure', () => {
     process.env.OPEN_PDF_STUB = JSON.stringify({
         message: 'disk said no',
         code: 'io/exists',
         detail: { params: { path: 'out.pdf', overwritten: true } },
     });
     const error = capture();
-    assert.equal(error.code, 'io/exists');
-    assert.deepEqual(error.params, {});
-    assert.equal(error.failure, undefined);
-    assert.equal(error.message, 'disk said no');
+    assert.equal(error.code, 'binding/failure');
+    assert.deepEqual(error.params, { reason: 'disk said no', code: 'io/exists' });
+    assert.equal(error.message, 'the native binding reported a failure: disk said no');
 });
 
-test('a payload missing a required key is withheld', () => {
+test('a payload missing a required key lands on binding/failure', () => {
     process.env.OPEN_PDF_STUB = JSON.stringify({
         message: 'disk said no',
         code: 'io/read',
         detail: { params: { path: 'input.pdf' } },
     });
     const error = capture();
-    assert.equal(error.code, 'io/read');
-    assert.deepEqual(error.params, {});
-    assert.equal(error.failure, undefined);
+    assert.equal(error.code, 'binding/failure');
+    assert.deepEqual(error.params, { reason: 'disk said no', code: 'io/read' });
 });
 
-test('a payload with a mistyped key is withheld', () => {
+test('a payload with a mistyped key lands on binding/failure', () => {
     process.env.OPEN_PDF_STUB = JSON.stringify({
         message: 'disk said no',
         code: 'io/read',
         detail: { params: { path: 'input.pdf', kind: 7 } },
     });
     const error = capture();
-    assert.equal(error.code, 'io/read');
-    assert.deepEqual(error.params, {});
-    assert.equal(error.failure, undefined);
+    assert.equal(error.code, 'binding/failure');
+    assert.deepEqual(error.params, { reason: 'disk said no', code: 'io/read' });
 });
 
 test('a valid payload exposes the machine branch next to the copy', () => {
@@ -155,7 +158,8 @@ test('a failure without any code surfaces as binding/failure', () => {
     process.env.OPEN_PDF_STUB = JSON.stringify({ message: 'boom' });
     const error = capture();
     assert.equal(error.code, 'binding/failure');
-    assert.equal(error.message, 'boom');
+    assert.deepEqual(error.params, { reason: 'boom' });
+    assert.equal(error.message, 'the native binding reported a failure: boom');
 });
 
 test('zh-CN rendering changes only the copy, never the machine fields', () => {

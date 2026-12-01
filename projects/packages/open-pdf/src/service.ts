@@ -8,7 +8,7 @@
 
 import { copyFileSync, existsSync, statSync } from 'node:fs';
 
-import { NotImplementedError, OpenPdfError, normalizeErrorParams, renderErrorCopy } from './errors.js';
+import { NotImplementedError, OpenPdfError } from './errors.js';
 import { nativeBinding } from './native.js';
 import type {
     ArrangeReport,
@@ -76,14 +76,9 @@ function translate(error: unknown): OpenPdfError {
     }
     const native = error instanceof Error ? (error as Error & { code?: unknown; detail?: unknown }) : undefined;
     const message = native ? native.message : String(error);
-    const rawCode = native?.code;
-    if (typeof rawCode === 'string') {
-        // The binding delivers a `code` plus a payload; the payload is validated
-        // against the code's frozen shape instead of being trusted as-is.
-        const params = normalizeErrorParams(rawCode, readPayload(native?.detail));
-        return new OpenPdfError(rawCode, renderErrorCopy(rawCode, params, message), { params, cause: error });
-    }
-    return new OpenPdfError('binding/failure', message, { cause: error });
+    // The binding delivers a `code` plus a payload; the code picks the branch and
+    // the payload is validated against its frozen shape, never trusted as-is.
+    return OpenPdfError.fromWire(native?.code, message, readPayload(native?.detail), { cause: error });
 }
 
 function readPayload(detail: unknown): unknown {
@@ -330,36 +325,24 @@ export function expandPageList(spec: string, total: number): number[] {
     const parts = spec.split(',').map((part) => part.trim()).filter((part) => part.length > 0);
     if (parts.length === 0) {
         const reason = '`pages` must list 1-based pages such as `1-3,5`';
-        throw new OpenPdfError('session/argument-invalid', reason, {
-            details: { feature: 'keepPages' },
-            params: { reason, pages: spec },
-        });
+        throw OpenPdfError.argumentInvalid(reason, { pages: spec }, { details: { feature: 'keepPages' } });
     }
     const selected = new Set<number>();
     for (const part of parts) {
         const bounds = part.split('-');
         if (bounds.length > 2 || !bounds.every((bound) => /^\d+$/.test(bound))) {
             const reason = `\`${part}\` is not a page number or range`;
-            throw new OpenPdfError('session/argument-invalid', reason, {
-                details: { feature: 'keepPages' },
-                params: { reason, pages: spec },
-            });
+            throw OpenPdfError.argumentInvalid(reason, { pages: spec }, { details: { feature: 'keepPages' } });
         }
         const start = Number(bounds[0]);
         const end = bounds.length === 1 ? start : Number(bounds[1]);
         if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) {
             const reason = `\`${part}\` is not a 1-based page range`;
-            throw new OpenPdfError('session/argument-invalid', reason, {
-                details: { feature: 'keepPages' },
-                params: { reason, pages: spec },
-            });
+            throw OpenPdfError.argumentInvalid(reason, { pages: spec }, { details: { feature: 'keepPages' } });
         }
         if (end > total) {
             const reason = `\`${part}\` reaches past the document's ${total} pages`;
-            throw new OpenPdfError('session/argument-invalid', reason, {
-                details: { feature: 'keepPages' },
-                params: { reason, pages: spec },
-            });
+            throw OpenPdfError.argumentInvalid(reason, { pages: spec }, { details: { feature: 'keepPages' } });
         }
         for (let page = start; page <= end; page += 1) {
             selected.add(page);
@@ -391,10 +374,11 @@ export function keepPages(path: string, pages: string, out: string, overwrite = 
     const removed = Array.from({ length: total }, (_, index) => index + 1).filter((page) => !selected.has(page));
     if (removed.length === 0) {
         if (!overwrite && existsSync(out)) {
-            throw new OpenPdfError('io/exists', `${out} already exists; pass overwrite to replace it`, {
-                details: { feature: 'keepPages', path: out },
-                params: { path: out },
-            });
+            throw OpenPdfError.ioExists(
+                out,
+                `${out} already exists; pass overwrite to replace it`,
+                { details: { feature: 'keepPages' } },
+            );
         }
         copyFileSync(path, out);
         return { path: out, pages: total, kept: total, removed: 0, bytes: statSync(out).size, fidelity: [] };

@@ -35,7 +35,7 @@ export interface ErrorParamsByCode {
     readonly 'io/write': { readonly path: string };
     readonly 'io/exists': { readonly path: string };
     readonly 'capability/not-implemented': { readonly feature: string };
-    readonly 'binding/failure': Readonly<Record<string, never>>;
+    readonly 'binding/failure': { readonly reason: string; readonly code?: string };
 }
 
 /** Per-code machine branch: the code and its frozen payload travel together. */
@@ -61,7 +61,6 @@ export type OpenPdfErrorParams = ErrorParamsByCode[OpenPdfErrorCode] | Readonly<
 export interface OpenPdfErrorOptions {
     readonly recoverable?: boolean;
     readonly details?: OpenPdfErrorDetails;
-    readonly params?: OpenPdfErrorParams;
     readonly cause?: unknown;
 }
 
@@ -80,7 +79,7 @@ const paramShapes: Readonly<Record<OpenPdfErrorCode, ParamShape>> = {
     'io/write': { required: ['path'] },
     'io/exists': { required: ['path'] },
     'capability/not-implemented': { required: ['feature'] },
-    'binding/failure': { required: [] },
+    'binding/failure': { required: ['reason'], optional: ['code'] },
 };
 
 /**
@@ -126,58 +125,174 @@ export function normalizeErrorParams(code: string, payload: unknown): OpenPdfErr
     return parseErrorParams(code, payload) ?? {};
 }
 
+/** Extra locators an `session/argument-invalid` payload may carry. */
+export interface OpenPdfArgumentDetails {
+    /** Page selection the request carried, such as `1-3,5`. */
+    readonly pages?: string;
+    /** Argument name that was rejected. */
+    readonly arg?: string;
+    /** Conflicting argument the request also carried. */
+    readonly with?: string;
+}
+
+/** How an inbound wire failure classifies before it becomes an error. */
+type WireResolution =
+    | { readonly kind: 'known'; readonly code: OpenPdfErrorCode; readonly params: OpenPdfErrorParams }
+    | { readonly kind: 'unknown-code'; readonly code: string | null }
+    | { readonly kind: 'malformed'; readonly code: OpenPdfErrorCode };
+
+/**
+ * Classifies one inbound code and payload.
+ *
+ * A known code with a matching payload is `known`. A code outside the contract
+ * stays `unknown-code`, never dressed up as a known code. A known code whose
+ * payload breaks the frozen shape is `malformed`. Only {@link OpenPdfError.fromWire}
+ * turns a resolution into an instance, so no caller supplies a code of its own.
+ */
+function resolveWire(code: unknown, payload: unknown): WireResolution {
+    if (typeof code !== 'string') {
+        return { kind: 'unknown-code', code: null };
+    }
+    if (!knownCodes.has(code)) {
+        return { kind: 'unknown-code', code };
+    }
+    const parsed = parseErrorParams(code, payload);
+    if (parsed === undefined) {
+        return { kind: 'malformed', code: code as OpenPdfErrorCode };
+    }
+    return { kind: 'known', code: code as OpenPdfErrorCode, params: parsed };
+}
+
 /** Every failure thrown or rejected by this package. */
 export class OpenPdfError extends Error {
-    /** Stable, comparable code. */
-    readonly code: OpenPdfErrorCode;
+    /** The code and its frozen payload, as a discriminated union. */
+    readonly failure: OpenPdfFailure;
     /** Whether retrying with different input or state can succeed. */
     readonly recoverable: boolean;
     /** Optional locators. */
     readonly details: OpenPdfErrorDetails;
-    /** Typed parameters of the code, normalized against its frozen shape. */
-    readonly params: OpenPdfErrorParams;
-    /** Machine branch: set only when the code is known and its payload matches. */
-    readonly failure: OpenPdfFailure | undefined;
 
-    constructor(code: string, message: string, options: OpenPdfErrorOptions = {}) {
+    /** Only the factories and {@link NotImplementedError} may build one. */
+    protected constructor(failure: OpenPdfFailure, message: string, options: OpenPdfErrorOptions = {}) {
         super(message, options.cause === undefined ? undefined : { cause: options.cause });
         this.name = 'OpenPdfError';
-        this.code = code as OpenPdfErrorCode;
+        this.failure = failure;
         this.recoverable = options.recoverable ?? false;
         this.details = Object.freeze({ ...options.details });
-        const provided = options.params === undefined ? defaultParams(code, message, options.details) : options.params;
-        const params = normalizeErrorParams(code, provided);
-        this.params = Object.freeze(params);
-        this.failure = freezeFailure(code, params);
     }
-}
 
-/** Derives the parameters a product-built failure carries when none were given. */
-function defaultParams(code: string, message: string, details: OpenPdfErrorDetails | undefined): OpenPdfErrorParams {
-    switch (code) {
-        case 'session/argument-invalid':
-        case 'format/invalid':
-        case 'format/unsupported':
-            return { reason: message };
-        case 'capability/not-implemented':
-            return details?.feature === undefined ? {} : { feature: details.feature };
-        default:
-            return {};
+    /** Stable, comparable code. */
+    get code(): OpenPdfErrorCode {
+        return this.failure.code;
     }
-}
 
-function freezeFailure(code: string, params: OpenPdfErrorParams): OpenPdfFailure | undefined {
-    if (!knownCodes.has(code)) {
-        return undefined;
+    /** Frozen parameters of {@link code}. */
+    get params(): OpenPdfErrorParams {
+        return this.failure.params;
     }
-    const parsed = parseErrorParams(code, params);
-    return parsed === undefined ? undefined : ({ code, params: parsed } as OpenPdfFailure);
+
+    /**
+     * Wraps one failure reported by the native binding.
+     *
+     * The code decides the branch: a known code is validated against its frozen
+     * payload, a code outside the contract stays an independent unknown branch,
+     * and a payload that breaks its shape is malformed. Both of the latter land
+     * on the structured `binding/failure` code while keeping the original code
+     * and text as payload, so no branch depends on prose.
+     */
+    static fromWire(
+        code: unknown,
+        message: string,
+        payload?: unknown,
+        options: OpenPdfErrorOptions = {},
+    ): OpenPdfError {
+        const resolved = resolveWire(code, payload);
+        let failure: OpenPdfFailure;
+        if (resolved.kind === 'known') {
+            failure = { code: resolved.code, params: resolved.params } as OpenPdfFailure;
+        } else if (resolved.code === null) {
+            failure = { code: 'binding/failure', params: { reason: message } };
+        } else {
+            failure = { code: 'binding/failure', params: { reason: message, code: resolved.code } };
+        }
+        return new OpenPdfError(failure, renderErrorCopy(failure.code, failure.params, message), options);
+    }
+
+    /** A local request whose input violates the declared contract. */
+    static argumentInvalid(
+        reason: string,
+        extra: OpenPdfArgumentDetails = {},
+        options: OpenPdfErrorOptions = {},
+    ): OpenPdfError {
+        const params: ErrorParamsByCode['session/argument-invalid'] = { reason, ...extra };
+        return new OpenPdfError({ code: 'session/argument-invalid', params }, reason, options);
+    }
+
+    /** The input is not a PDF this build can read. */
+    static formatInvalid(reason: string, options: OpenPdfErrorOptions = {}): OpenPdfError {
+        return new OpenPdfError({ code: 'format/invalid', params: { reason } }, reason, options);
+    }
+
+    /** The request names a format or feature this build does not carry. */
+    static formatUnsupported(reason: string, options: OpenPdfErrorOptions = {}): OpenPdfError {
+        return new OpenPdfError({ code: 'format/unsupported', params: { reason } }, reason, options);
+    }
+
+    /** Reading a file failed; the OS error kind travels with the code. */
+    static ioRead(
+        path: string,
+        kind: string,
+        message: string,
+        options: OpenPdfErrorOptions = {},
+    ): OpenPdfError {
+        return new OpenPdfError({ code: 'io/read', params: { path, kind } }, message, options);
+    }
+
+    /** Publishing a file failed. */
+    static ioWrite(path: string, message: string, options: OpenPdfErrorOptions = {}): OpenPdfError {
+        return new OpenPdfError({ code: 'io/write', params: { path } }, message, options);
+    }
+
+    /** The target is present and overwrite was not granted. */
+    static ioExists(path: string, message: string, options: OpenPdfErrorOptions = {}): OpenPdfError {
+        return new OpenPdfError(
+            { code: 'io/exists', params: { path } },
+            message,
+            { ...options, details: { ...options.details, path } },
+        );
+    }
+
+    /** A declared capability is not wired in this build. */
+    static notImplemented(
+        feature: string,
+        message = `\`${feature}\` needs the native OpenPDF addon`,
+        options: OpenPdfErrorOptions = {},
+    ): OpenPdfError {
+        return new OpenPdfError(
+            { code: 'capability/not-implemented', params: { feature } },
+            message,
+            { ...options, details: { ...options.details, feature } },
+        );
+    }
+
+    /** A local failure outside the native contract, kept structured. */
+    static bindingFailure(reason: string, options: OpenPdfErrorOptions = {}): OpenPdfError {
+        return new OpenPdfError(
+            { code: 'binding/failure', params: { reason } },
+            renderErrorCopy('binding/failure', { reason }, reason),
+            options,
+        );
+    }
 }
 
 /** Reported when the native addon is not installed. */
 export class NotImplementedError extends OpenPdfError {
     constructor(feature: string, message = `\`${feature}\` needs the native OpenPDF addon`) {
-        super('capability/not-implemented', message, { recoverable: false, details: { feature } });
+        super(
+            { code: 'capability/not-implemented', params: { feature } },
+            message,
+            { recoverable: false, details: { feature } },
+        );
         this.name = 'NotImplementedError';
     }
 }
@@ -207,7 +322,7 @@ const messageCatalog: Readonly<Record<string, Readonly<Record<string, string>>>>
         'io/write': 'could not publish `{path}`',
         'io/exists': '`{path}` already exists; pass overwrite to replace it',
         'capability/not-implemented': 'the `{feature}` capability is not implemented yet',
-        'binding/failure': 'the native binding reported a failure without a stable code',
+        'binding/failure': 'the native binding reported a failure: {reason}',
     },
     'zh-CN': {
         'session/argument-invalid': '请求被拒绝：{reason}',
@@ -217,7 +332,7 @@ const messageCatalog: Readonly<Record<string, Readonly<Record<string, string>>>>
         'io/write': '无法发布 `{path}`',
         'io/exists': '`{path}` 已存在；传入 overwrite 以替换',
         'capability/not-implemented': '`{feature}` 能力尚未实现',
-        'binding/failure': '原生绑定返回了没有稳定码的失败',
+        'binding/failure': '原生绑定返回了失败：{reason}',
     },
 };
 

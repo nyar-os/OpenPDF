@@ -305,6 +305,11 @@ same code in JSON mode and in its human diagnostic:
 | `io/write` | Output could not be written. |
 | `io/exists` | Output exists and overwrite was not allowed. |
 | `capability/not-implemented` | The native addon is absent or the operation is not implemented. |
+| `binding/failure` | A local or upstream failure outside the contract; keeps `reason` and, when known, the original `code`. |
+
+`OpenPdfError` cannot be built with a free code: product code calls typed factories (`argumentInvalid`, `formatInvalid`, `formatUnsupported`, `ioRead`, `ioWrite`, `ioExists`, `notImplemented`, `bindingFailure`), and the binding path goes through `fromWire`, which validates a known code against its frozen payload, sends an unknown code or a malformed payload to `binding/failure`, and never parses the message for a code.
+
+On the Rust side, `open-pdf-core::ServiceError` exposes typed constructors (`io_read`, `format_invalid`, `io_exists`, `argument_invalid`). The free code pair is crate-private and reserved for forwarding an engine failure unchanged.
 
 CLI-side validation uses `open-pdf.cli.*` diagnostic codes and exits `1`:
 `input-required` (path and `--stdin` combined, or neither), `stdin-empty`,

@@ -99,7 +99,7 @@ test('the stable error code set is exported', () => {
         'capability/not-implemented',
         'binding/failure',
     ]);
-    assert.equal(new OpenPdfError('io/exists', 'exists').code, 'io/exists');
+    assert.equal(OpenPdfError.ioExists('out.pdf', 'exists').code, 'io/exists');
     assert.equal(OpenPdfError.prototype instanceof Error, true);
 });
 
